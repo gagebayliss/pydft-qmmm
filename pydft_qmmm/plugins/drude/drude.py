@@ -100,7 +100,7 @@ class CalculatorDrudeSCF(CalculatorPlugin):
     def __init__(
             self,
             force_tolerance: float = 0.10,
-            algorithm: str = "L-BFGS-B",
+            algorithm: str = "CG",
             max_iterations: int = 50,
             strict: bool = False,
     ) -> None:
@@ -159,8 +159,8 @@ class CalculatorDrudeSCF(CalculatorPlugin):
             self.scf = CompositeSCF(
                 [SCFAdapter(qm_calculator), self.drude_scf],
                 objective_index=0,  # Compare QM energies across macroiterations.
-                tolerance=1e-6,
-                maxiter=10,
+                tolerance=0.0026, #kJ/mol, roughly one microhartree
+                maxiter=5, 
             )
 
         # OpenMM assigns part of each parent's mass to its oscillator.

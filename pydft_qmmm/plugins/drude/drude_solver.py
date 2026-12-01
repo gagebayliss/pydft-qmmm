@@ -6,13 +6,22 @@ __all__ = ["DrudeCalculator", "DrudeSCF", "SCFAdapter", "CompositeSCF"]
 from typing import Protocol
 from typing import TYPE_CHECKING
 
-import numpy as np
-from numpy.typing import NDArray
+from numpy import int64 # woof
+try:
+    import cupy as xp
+    test = xp.asarray([0,1,2])
+    del test
+    USE_CUPY = True
+except:
+    import numpy as xp
+    USE_CUPY = False
 
 if TYPE_CHECKING:
     from pydft_qmmm.interfaces.psi4.psi4_interface import Psi4Interface
     from scipy.optimize import OptimizeResult
     from pydft_qmmm.calculators import Calculator
+    from numpy.typing import NDArray
+    from numpy import float64
 
 
 class DrudeCalculator:
@@ -34,10 +43,15 @@ class DrudeCalculator:
         system = calculator.system
         mask = system.virtual_types.base == "drude"
         self.indices = system.virtual_site_indices.base[mask]
-        self.parent_indices = np.array(
-            [parent for (parent,) in system.virtual_parents.base[mask]],
-            dtype=np.int64,
-        )
+        if USE_CUPY:
+            self.parent_indices = xp.asnumpy(
+                [parent for (parent,) in system.virtual_parents.base[mask]],
+            ).astype(int64,copy=False)
+        else:
+            self.parent_indices = xp.asarray(
+                [parent for (parent,) in system.virtual_parents.base[mask]],
+                dtype=xp.int64,
+            )
         self.external_potential = external_potential
         self.qm_interface = qm_interface
         self.density_matrix = None
@@ -50,19 +64,21 @@ class DrudeCalculator:
 
     def calculate(
             self,
-            positions: NDArray[np.float64],
-    ) -> tuple[float, NDArray[np.float64]]:
+            positions: NDArray[float64],
+    ) -> tuple[float, NDArray[float64]]:
         """Return combined energy and its gradient over Drude displacements."""
         self.state = positions
         results = self.calculator.calculate(return_components=False)
         energy = results.energy
         forces = results.forces.copy()
+
         if self.external_potential is not None:
             external = self.external_potential.calculate(
                 return_components=False,
             )
             energy += external.energy
             forces += external.forces
+
         if self.qm_interface is not None:
             if self.density_matrix is None:
                 raise RuntimeError("Set the QM density before evaluating Drude forces.")
@@ -77,19 +93,63 @@ class DrudeCalculator:
             )
             for i, electric_field in zip(indices, field):
                 forces[i] += system.charges[i] * electric_field
-        return energy, -forces[self.indices].reshape(-1)
+        
+        anharm_energy, anharm_grad = self._anharmonic_pot()
 
-    @property
-    def state(self) -> NDArray[np.float64]:
-        """Return the flattened displacements from the parent atoms."""
-        return np.asarray(
+        energy += anharm_energy
+
+        gradient = -forces[self.indices].reshape(-1)
+        gradient += anharm_grad
+
+        print(energy)
+        print(gradient)
+
+        return energy, gradient
+
+    def _anharmonic_pot(
+            self,
+            ) -> tuple[float, NDArray[float64]]:
+        """return energy and gradient of anharmonic potential for
+        preventing polarization catastrophe.
+        """
+        k = 50000 # TODO: needs to be validated for other drude models besides swm4ndp. maybe choose
+        # automatically based on drude force constant.
+        power = 6
+        positions = self._get_drude_coordinates()
+        r = xp.sqrt((positions**2).sum(axis=1))
+        energy = float(xp.sum(k*r**power)) # is this why? # yeah.... cp.float64 isn't recognized ig
+        gradient = power * k * r[:,None] ** (power-2) * positions 
+        # power - 2 because positions is r times unit direction
+        if USE_CUPY:
+            gradient = xp.asnumpy(gradient)
+        print(energy)
+        print(gradient)
+        return energy, gradient.reshape(-1)
+        # testing in production!
+
+    # want internal get_state that bypasses cupy conversion
+    def _get_drude_coordinates(self) -> NDArray[float64]:
+        temp_state = xp.asarray(
             self.calculator.system.positions[self.indices]
             - self.calculator.system.positions[self.parent_indices],
-        ).reshape(-1).copy()
+        )
+        return temp_state
+
+    @property
+    def state(self) -> NDArray[float64]:
+        """Return the flattened displacements from the parent atoms."""
+        temp_state = self._get_drude_coordinates().reshape(-1)
+        if USE_CUPY:
+            temp_state = xp.asnumpy(temp_state)
+        return temp_state
+
 
     @state.setter
-    def state(self, coordinates: NDArray[np.float64]) -> None:
-        coordinates = np.asarray(coordinates, dtype=float)
+    def state(self, coordinates: NDArray[float64]) -> None:
+        if USE_CUPY:
+            coordinates = xp.asnumpy(coordinates)
+        else:
+            coordinates = xp.asarray(coordinates)
         self.calculator.system.positions[self.indices] = (
             self.calculator.system.positions[self.parent_indices]
             + coordinates.reshape(-1, 3)
@@ -118,14 +178,14 @@ class DrudeSCF:
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be positive.")
-        if not np.isfinite(force_tolerance) or force_tolerance <= 0:
+        if not xp.isfinite(force_tolerance) or force_tolerance <= 0:
             raise ValueError("force_tolerance must be finite and positive.")
         self.calculator = calculator
         self.max_iterations = max_iterations
         self.algorithm = algorithm
         self.force_tolerance = force_tolerance
         self.result: OptimizeResult | None = None
-        self._last_displacements: NDArray[np.float64] | None = None
+        self._last_displacements: NDArray[float64] | None = None
 
     def restore_guess(self) -> None:
         """Place the previous solution relative to the current parents."""
@@ -168,10 +228,12 @@ class DrudeSCF:
                 method=self.algorithm, options=options,
             )
         energy, gradient = self.calculator.calculate(self.result.x)
+        if USE_CUPY:
+            gradient = xp.asarray(gradient)
         converged = bool(
-            np.isfinite(energy)
-            and np.all(np.isfinite(gradient))
-            and np.max(np.abs(gradient)) <= self.force_tolerance
+            xp.isfinite(energy)
+            and xp.all(xp.isfinite(gradient))
+            and xp.max(xp.abs(gradient)) <= self.force_tolerance
         )
         if converged:
             self._last_displacements = self.result.x.copy()
@@ -193,7 +255,7 @@ class SCFAdapter:
 
     def solve(self) -> tuple[float, bool]:
         result = self.calculator.calculate(return_forces=False, return_components=False)
-        return result.energy, bool(np.isfinite(result.energy))
+        return result.energy, bool(xp.isfinite(result.energy))
 
 
 class CompositeSCF:
@@ -215,7 +277,7 @@ class CompositeSCF:
     ) -> None:
         if not 0 <= objective_index < len(scf_objects):
             raise ValueError("objective_index must identify a solver.")
-        if not np.isfinite(tolerance) or tolerance <= 0:
+        if not xp.isfinite(tolerance) or tolerance <= 0:
             raise ValueError("tolerance must be finite and positive.")
         if maxiter < 1:
             raise ValueError("maxiter must be positive.")
@@ -226,7 +288,7 @@ class CompositeSCF:
 
     def solve(self) -> tuple[float, bool]:
         """Return the last objective and the coupled convergence status."""
-        previous_value = np.inf
+        previous_value = xp.inf
         for _ in range(self.maxiter):
             all_converged = True
             for index, scf in enumerate(self.scf_objects):
