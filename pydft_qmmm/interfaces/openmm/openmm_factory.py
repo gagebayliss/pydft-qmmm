@@ -165,10 +165,13 @@ def openmm_interface_factory(
 
     # Sanity check the PME settings.
     if nonbonded_method.upper() == "PME":
-        threads = base_context.getPlatform().getPropertyValue(
-            base_context,
-            "Threads",
-        )
+        if platform == "CPU":
+            threads = base_context.getPlatform().getPropertyValue(
+                base_context,
+                "Threads",
+            )
+        else:
+            threads = 1
         grid_size = (math.prod(pme_gridnumber) + 3) // 4
         grid_end = grid_size * (int(threads) + 1)
         if grid_end > 2**31:
