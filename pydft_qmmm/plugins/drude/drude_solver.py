@@ -133,7 +133,9 @@ class DrudeSCF:
         force_tolerance: Maximum auxiliary-coordinate force component in kJ/mol/angstrom.
         r_cut: Maximum parent-relative displacement in angstroms. None uses
             ordinary Cartesian displacements.
-        amax: Optional upper bound on the scalar Wolfe line-search step.
+        max_step: Maximum trial displacement per Drude per iteration in angstroms.
+            With bounded coordinates, this limits the auxiliary step and hence
+            also bounds the physical displacement.
             Setting it selects CG for either CG or L-BFGS-B.
 
     Attributes:
@@ -149,7 +151,7 @@ class DrudeSCF:
             algorithm: str = "L-BFGS-B",
             force_tolerance: float = 0.10,
             r_cut: float | None = None,
-            amax: float | None = None,
+            max_step: float | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be positive.")
@@ -157,14 +159,14 @@ class DrudeSCF:
             raise ValueError("force_tolerance must be finite and positive.")
         if r_cut is not None and (not np.isfinite(r_cut) or r_cut <= 0):
             raise ValueError("r_cut must be finite and positive.")
-        if amax is not None:
-            if not np.isfinite(amax) or amax <= 0:
-                raise ValueError("amax must be finite and positive.")
+        if max_step is not None:
+            if not np.isfinite(max_step) or max_step <= 0:
+                raise ValueError("max_step must be finite and positive.")
             if algorithm.upper() not in ("CG", "L-BFGS-B"):
-                raise ValueError("amax is supported with CG or the L-BFGS-B fallback.")
+                raise ValueError("max_step is supported with CG or the L-BFGS-B fallback.")
         self.calculator = calculator
         self.r_cut = r_cut
-        self.amax = amax
+        self.max_step = max_step
         self.max_iterations = max_iterations
         self.algorithm = algorithm
         self.force_tolerance = force_tolerance
@@ -213,10 +215,10 @@ class DrudeSCF:
             "maxiter": self.max_iterations,
         }
         method = self.algorithm
-        if self.amax is not None:
+        if self.max_step is not None:
             from ._cg import minimize_cg
             method = minimize_cg
-            options["amax"] = self.amax
+            options["max_step"] = self.max_step
         elif method == "L-BFGS-B":
             options["ftol"] = 0.0
         auxiliary = self._last_auxiliary

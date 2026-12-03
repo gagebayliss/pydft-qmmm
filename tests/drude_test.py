@@ -543,40 +543,53 @@ def test_openmm_anharmonic_drude(drude_dimer, radius):
         assert result.components["Base Drude Anharmonic Energy"] == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("amax", [0., -1., np.nan, np.inf])
-def test_invalid_line_search_limit(amax):
-    with pytest.raises(ValueError, match="amax"):
-        DrudeSCF(None, amax=amax)
+@pytest.mark.parametrize("max_step", [0., -1., np.nan, np.inf])
+def test_invalid_line_search_limit(max_step):
+    with pytest.raises(ValueError, match="max_step"):
+        DrudeSCF(None, max_step=max_step)
 
 
-def test_cg_line_search_trial_limit():
+def test_cg_line_search_trial_limit(monkeypatch):
     from scipy.optimize import minimize
-    from pydft_qmmm.plugins.drude._cg import minimize_cg
+    from pydft_qmmm.plugins.drude import _cg
 
-    trials = []
+    max_step = .1
+    start = np.array([.6, -.8, 0., .2, .2, .1])
+    origin = start.copy()
+    bounds = []
+    search = _cg._line_search_wolfe12
+
+    def record_search(f, jac, x, direction, *args, **kwargs):
+        nonlocal origin
+        origin = x.copy()
+        bounds.append(kwargs["amax"])
+        longest = np.linalg.norm(direction.reshape(-1, 3), axis=1).max()
+        assert kwargs["amax"] * longest == pytest.approx(max_step)
+        return search(f, jac, x, direction, *args, **kwargs)
 
     def harmonic(x):
-        trials.append(x.copy())
+        distances = np.linalg.norm((x - origin).reshape(-1, 3), axis=1)
+        assert distances.max() <= max_step + 1e-14
         return .5 * x @ x, x.copy()
 
-    # During the first search p = -x0, so every trial reveals its alpha.
-    x0 = np.array([1.])
-    minimize(harmonic, x0, jac=True, method=minimize_cg,
-             options=dict(gtol=1e-10, maxiter=1, amax=.1))
-    assert len(trials) > 1
-    np.testing.assert_allclose(min(x[0] for x in trials), .9)
-    assert all(.9 <= x[0] <= 1. for x in trials)
+    monkeypatch.setattr(_cg, "_line_search_wolfe12", record_search)
+    result = minimize(harmonic, start, jac=True, method=_cg.minimize_cg,
+                      options=dict(gtol=1e-10, maxiter=20, max_step=max_step))
+    assert result.success, result.message
+    np.testing.assert_allclose(result.x, 0., atol=1e-10)
+    assert len(bounds) >= 10
+    assert max(bounds) > min(bounds)
 
 
 @pytest.mark.parametrize("r_cut", [None, .2])
 @pytest.mark.parametrize("prefactor", [0., 50000.])
-@pytest.mark.parametrize("amax", [None, .001])
-def test_drude_options_together(drude_dimer, r_cut, prefactor, amax):
+@pytest.mark.parametrize("max_step", [None, .01])
+def test_drude_options_together(drude_dimer, r_cut, prefactor, max_step):
     calc = MMHamiltonian(
         forcefield=FORCEFIELD, nonbonded_method="NoCutoff", platform="Reference",
         drude_anharmonic_prefactor=prefactor,
     ).build_calculator(drude_dimer)
-    plugin = CalculatorDrudeSCF(r_cut=r_cut, amax=amax, strict=True)
+    plugin = CalculatorDrudeSCF(r_cut=r_cut, max_step=max_step, strict=True)
     calc.register_plugin(plugin)
     result = calc.calculate()
     assert np.isfinite(result.energy)

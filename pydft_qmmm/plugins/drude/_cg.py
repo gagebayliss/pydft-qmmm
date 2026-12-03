@@ -1,4 +1,4 @@
-"""SciPy 1.18 CG with an exposed Wolfe line-search upper bound.
+"""SciPy 1.18 CG with a per-Drude displacement limit.
 
 Adapted from scipy.optimize._optimize._minimize_cg.
 """
@@ -38,7 +38,7 @@ from scipy.optimize import OptimizeResult
 from scipy.optimize._optimize import _LineSearchError, _line_search_wolfe12, _prepare_scalar_function
 
 
-def minimize_cg(fun, x0, *, jac, gtol, maxiter, amax, **kwargs):
+def minimize_cg(fun, x0, *, jac, gtol, maxiter, max_step, **kwargs):
     """SciPy custom minimizer for the analytic Drude objective."""
     objective = _prepare_scalar_function(fun, x0, jac=jac)
     f = objective.fun
@@ -89,6 +89,12 @@ def minimize_cg(fun, x0, *, jac, gtol, maxiter, amax, **kwargs):
             # Accept step if sufficient descent condition applies.
             return np.dot(pk, gfk) <= -sigma_3 * np.dot(gfk, gfk)
 
+        # alpha * pk moves all Drudes together. Bound the longest 3D step.
+        longest = np.hypot.reduce(pk.reshape(-1, 3), axis=1).max()
+        if not np.isfinite(longest) or longest == 0:
+            warnflag = 2
+            break
+        amax = max_step / longest
         try:
             alpha_k, _, _, old_fval, old_old_fval, gfkp1 = _line_search_wolfe12(
                 f, myfprime, xk, pk, gfk, old_fval, old_old_fval,
@@ -96,9 +102,26 @@ def minimize_cg(fun, x0, *, jac, gtol, maxiter, amax, **kwargs):
                 extra_condition=descent_condition,
             )
         except _LineSearchError:
-            # Line search failed to find a better solution.
-            warnflag = 2
-            break
+            # A short cap can preclude Wolfe curvature even on a quadratic.
+            # Accept the endpoint if it gives sufficient decrease and still
+            # slopes downhill too steeply for Wolfe. Restart CG at that point.
+            endpoint = xk + amax * pk
+            value = f(endpoint)
+            slope = np.dot(gfk, pk)
+            if not (np.isfinite(value) and value < old_fval
+                    and value <= old_fval + 1e-4 * amax * slope):
+                warnflag = 2
+                break
+            gradient = myfprime(endpoint)
+            if not np.dot(gradient, pk) < 0.4 * slope:
+                warnflag = 2
+                break
+            old_old_fval, old_fval = old_fval, value
+            xk, gfk = endpoint, gradient
+            pk = -gfk
+            gnorm = np.linalg.norm(gfk, ord=np.inf)
+            k += 1
+            continue
 
         # Reuse already computed results if possible
         if alpha_k == cached_step[0]:
