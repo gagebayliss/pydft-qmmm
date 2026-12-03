@@ -541,3 +541,44 @@ def test_openmm_anharmonic_drude(drude_dimer, radius):
         result = calculator.calculate()
         assert result.energy - baseline.calculate().energy == pytest.approx(expected, abs=1e-10)
         assert result.components["Base Drude Anharmonic Energy"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("amax", [0., -1., np.nan, np.inf])
+def test_invalid_line_search_limit(amax):
+    with pytest.raises(ValueError, match="amax"):
+        DrudeSCF(None, amax=amax)
+
+
+def test_cg_line_search_trial_limit():
+    from scipy.optimize import minimize
+    from pydft_qmmm.plugins.drude._cg import minimize_cg
+
+    trials = []
+
+    def harmonic(x):
+        trials.append(x.copy())
+        return .5 * x @ x, x.copy()
+
+    # During the first search p = -x0, so every trial reveals its alpha.
+    x0 = np.array([1.])
+    minimize(harmonic, x0, jac=True, method=minimize_cg,
+             options=dict(gtol=1e-10, maxiter=1, amax=.1))
+    assert len(trials) > 1
+    np.testing.assert_allclose(min(x[0] for x in trials), .9)
+    assert all(.9 <= x[0] <= 1. for x in trials)
+
+
+@pytest.mark.parametrize("r_cut", [None, .2])
+@pytest.mark.parametrize("prefactor", [0., 50000.])
+@pytest.mark.parametrize("amax", [None, .001])
+def test_drude_options_together(drude_dimer, r_cut, prefactor, amax):
+    calc = MMHamiltonian(
+        forcefield=FORCEFIELD, nonbonded_method="NoCutoff", platform="Reference",
+        drude_anharmonic_prefactor=prefactor,
+    ).build_calculator(drude_dimer)
+    plugin = CalculatorDrudeSCF(r_cut=r_cut, amax=amax, strict=True)
+    calc.register_plugin(plugin)
+    result = calc.calculate()
+    assert np.isfinite(result.energy)
+    assert ("Base Drude Anharmonic Energy" in result.components) == bool(prefactor)
+    assert np.max(np.abs(plugin.drude_scf.result.projected_forces)) <= plugin.force_tolerance

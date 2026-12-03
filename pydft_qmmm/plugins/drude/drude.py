@@ -97,6 +97,8 @@ class CalculatorDrudeSCF(CalculatorPlugin):
         max_iterations: Maximum Drude optimization iterations per step.
         r_cut: Maximum parent-relative displacement in angstroms. None uses
             ordinary Cartesian displacements.
+        amax: Optional upper bound on the scalar Wolfe line-search step.
+            Setting it selects CG for either CG or L-BFGS-B.
     """
 
     def __init__(
@@ -106,12 +108,14 @@ class CalculatorDrudeSCF(CalculatorPlugin):
             max_iterations: int = 50,
             strict: bool = False,
             r_cut: float | None = None,
+            amax: float | None = None,
     ) -> None:
         self.force_tolerance = force_tolerance
         self.algorithm = algorithm
         self.max_iterations = max_iterations
         self.strict = strict
         self.r_cut = r_cut
+        self.amax = amax
         self._bypass_plugin = False
 
     def modify(self, calculator: Calculator):
@@ -157,6 +161,7 @@ class CalculatorDrudeSCF(CalculatorPlugin):
             algorithm=self.algorithm,
             force_tolerance=self.force_tolerance,
             r_cut=self.r_cut,
+            amax=self.amax,
         )
         if qm_calculator is None:
             self.scf = self.drude_scf

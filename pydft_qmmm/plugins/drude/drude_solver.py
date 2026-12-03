@@ -133,6 +133,8 @@ class DrudeSCF:
         force_tolerance: Maximum auxiliary-coordinate force component in kJ/mol/angstrom.
         r_cut: Maximum parent-relative displacement in angstroms. None uses
             ordinary Cartesian displacements.
+        amax: Optional upper bound on the scalar Wolfe line-search step.
+            Setting it selects CG for either CG or L-BFGS-B.
 
     Attributes:
         result: SciPy result in auxiliary coordinates. Its physical_forces and
@@ -147,6 +149,7 @@ class DrudeSCF:
             algorithm: str = "L-BFGS-B",
             force_tolerance: float = 0.10,
             r_cut: float | None = None,
+            amax: float | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be positive.")
@@ -154,8 +157,14 @@ class DrudeSCF:
             raise ValueError("force_tolerance must be finite and positive.")
         if r_cut is not None and (not np.isfinite(r_cut) or r_cut <= 0):
             raise ValueError("r_cut must be finite and positive.")
+        if amax is not None:
+            if not np.isfinite(amax) or amax <= 0:
+                raise ValueError("amax must be finite and positive.")
+            if algorithm.upper() not in ("CG", "L-BFGS-B"):
+                raise ValueError("amax is supported with CG or the L-BFGS-B fallback.")
         self.calculator = calculator
         self.r_cut = r_cut
+        self.amax = amax
         self.max_iterations = max_iterations
         self.algorithm = algorithm
         self.force_tolerance = force_tolerance
@@ -203,7 +212,12 @@ class DrudeSCF:
             "gtol": self.force_tolerance,
             "maxiter": self.max_iterations,
         }
-        if self.algorithm == "L-BFGS-B":
+        method = self.algorithm
+        if self.amax is not None:
+            from ._cg import minimize_cg
+            method = minimize_cg
+            options["amax"] = self.amax
+        elif method == "L-BFGS-B":
             options["ftol"] = 0.0
         auxiliary = self._last_auxiliary
         if auxiliary is None:
@@ -213,7 +227,7 @@ class DrudeSCF:
         for attempt in range(2):
             self.result = minimize(
                 self._objective, auxiliary, jac=True,
-                method=self.algorithm, options=options,
+                method=method, options=options,
             )
             energy, gradient, residual = self._evaluate(self.result.x)
             converged = bool(
@@ -227,7 +241,7 @@ class DrudeSCF:
             if self.r_cut is None and (self.result.success or self.result.nit == 0):
                 break
             if not self.result.success and not (
-                self.algorithm == "L-BFGS-B" and self.result.status == 2
+                method == "L-BFGS-B" and self.result.status == 2
             ):
                 break
             options["maxiter"] -= self.result.nit
