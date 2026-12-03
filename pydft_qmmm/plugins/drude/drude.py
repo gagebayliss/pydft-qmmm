@@ -92,9 +92,10 @@ class CachedForceCalculator(Calculator):
 class CalculatorDrudeSCF(CalculatorPlugin):
     """
     Args:
-        force_tolerance: Maximum residual force component in kJ/mol/angstrom.
+        force_tolerance: Maximum projected force component in kJ/mol/angstrom.
         algorithm: any scipy.optimize algorithm not requiring a Hessian.
         max_iterations: Maximum Drude optimization iterations per step.
+        r_cut: Maximum parent-relative Drude displacement in angstroms.
     """
 
     def __init__(
@@ -103,11 +104,13 @@ class CalculatorDrudeSCF(CalculatorPlugin):
             algorithm: str = "L-BFGS-B",
             max_iterations: int = 50,
             strict: bool = False,
+            r_cut: float = 0.2,
     ) -> None:
         self.force_tolerance = force_tolerance
         self.algorithm = algorithm
         self.max_iterations = max_iterations
-        self.strict = strict 
+        self.strict = strict
+        self.r_cut = r_cut
         self._bypass_plugin = False
 
     def modify(self, calculator: Calculator):
@@ -152,6 +155,7 @@ class CalculatorDrudeSCF(CalculatorPlugin):
             max_iterations=self.max_iterations,
             algorithm=self.algorithm,
             force_tolerance=self.force_tolerance,
+            r_cut=self.r_cut,
         )
         if qm_calculator is None:
             self.scf = self.drude_scf

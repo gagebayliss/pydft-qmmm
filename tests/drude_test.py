@@ -12,6 +12,9 @@ from pydft_qmmm.plugins import (
     CachedForceCalculator, CalculatorDrudeSCF, CompositeSCF, DrudeCalculator, DrudeSCF,
     QMForceCache,
 )
+from pydft_qmmm.plugins.drude.drude_solver import (
+    _auxiliary_displacements, _physical_displacements,
+)
 from pydft_qmmm.system.atom import Atom
 from pydft_qmmm.utils import KJMOL_PER_EH, Subsystem, VirtualSite, extract_virtual_sites
 
@@ -89,7 +92,8 @@ def test_frozen_density_relaxation(drude_problem, algorithm):
     assert energy < initial_energy
     final_energy, gradient = adapter.calculate(adapter.state)
     assert energy == pytest.approx(final_energy)
-    assert np.max(np.abs(gradient)) <= solver.force_tolerance
+    np.testing.assert_allclose(solver.result.physical_forces.ravel(), -gradient)
+    assert np.max(np.abs(solver.result.projected_forces)) <= solver.force_tolerance
     nuclear_indices = sorted(set(range(len(original))) - set(adapter.indices))
     np.testing.assert_array_equal(
         calculator.system.positions[nuclear_indices], original[nuclear_indices],
@@ -165,7 +169,7 @@ def test_solver_checks_final_forces_and_restores_accepted_point(
 
     def minimize(objective, initial, **kwargs):
         objective(initial + 0.1)  # Simulate a rejected line-search trial.
-        return SimpleNamespace(x=accepted, success=True)
+        return SimpleNamespace(x=initial, success=True, nit=0)
 
     monkeypatch.setattr("scipy.optimize.minimize", minimize)
     solver = DrudeSCF(adapter, force_tolerance=1e-10)
@@ -284,7 +288,7 @@ def test_calculator_relaxes_drudes(drude_problem, monkeypatch):
     np.testing.assert_array_equal(calculator.system.charges, expected_charges)
     results = calculator.calculate()
     assert np.isfinite(results.energy)
-    residual = results.forces[plugin.drude_scf.calculator.indices]
+    residual = plugin.drude_scf.result.projected_forces
     assert np.max(np.abs(residual)) <= plugin.force_tolerance
 
 
@@ -419,8 +423,92 @@ def test_scf_plugin_mass_transfer_and_warm_start(drude_dimer, monkeypatch):
     from scipy.optimize import minimize
 
     def check_initial(objective, initial, **kwargs):
-        np.testing.assert_allclose(initial, previous, atol=1e-14)
+        objective(initial)
+        np.testing.assert_allclose(plugin.scf.calculator.state, previous, atol=1e-14)
         return minimize(objective, initial, **kwargs)
 
     monkeypatch.setattr("scipy.optimize.minimize", check_initial)
     calculator.calculate()
+
+
+def test_drude_coordinate_map():
+    r_cut = 0.4
+    physical = np.array([[0., 0., 0.], [.21, -.17, .08]])
+    auxiliary = _auxiliary_displacements(physical, r_cut)
+    mapped, _ = _physical_displacements(auxiliary, r_cut)
+    np.testing.assert_allclose(mapped, physical)
+    rotation, _ = np.linalg.qr([[1., 3., 2.], [2., -1., 0.], [3., 2., -2.]])
+    rotated, _ = _physical_displacements(auxiliary.reshape(-1, 3) @ rotation, r_cut)
+    np.testing.assert_allclose(rotated, mapped @ rotation)
+    largest = np.finfo(float).max
+    extreme, _ = _physical_displacements(np.array([largest, -largest, 0.]), r_cut)
+    np.testing.assert_allclose(extreme[0], [r_cut / np.sqrt(2), -r_cut / np.sqrt(2), 0])
+    for radius in (r_cut, r_cut + .01, np.nan):
+        with pytest.raises(ValueError, match="inside r_cut"):
+            _auxiliary_displacements(np.array([0., radius, 0.]), r_cut)
+
+
+@pytest.mark.parametrize("r_cut", [0., -1., np.inf, np.nan])
+def test_invalid_drude_cutoff(r_cut):
+    with pytest.raises(ValueError, match="r_cut"):
+        DrudeSCF(None, r_cut=r_cut)
+
+
+def test_auxiliary_gradient(drude_problem):
+    _, adapter = drude_problem
+    solver = DrudeSCF(adapter, r_cut=.25)
+    u = np.array([.24, -.07, .12, .01, .13, -.08])
+    physical, _ = _physical_displacements(u, solver.r_cut)
+    expected_energy, _ = adapter.calculate(physical.ravel())
+    energy, analytic = solver._objective(u)
+    assert energy == pytest.approx(expected_energy)
+    step = 1e-5
+    numerical = [
+        (solver._objective(u + delta)[0] - solver._objective(u - delta)[0]) / (2 * step)
+        for delta in step * np.eye(len(u))
+    ]
+    np.testing.assert_allclose(analytic, numerical, atol=2e-5, rtol=0)
+
+
+@pytest.mark.parametrize("target_radius", [.15, .8])
+@pytest.mark.parametrize("algorithm", ["BFGS", "L-BFGS-B"])
+def test_field_driven_drude(target_radius, algorithm):
+    r_cut = .3
+    direction = np.array([2., -2., 1.]) / 3
+    field = target_radius * direction
+
+    class Oscillator:
+        indices = [0]
+        state = np.zeros(3)
+
+        def freeze_density(self):
+            pass
+
+        def calculate(self, displacement):
+            self.state = displacement.copy()
+            assert np.linalg.norm(displacement) <= r_cut * (1 + 1e-15)
+            return .5 * displacement @ displacement - field @ displacement, displacement - field
+
+    oscillator = Oscillator()
+    solver = DrudeSCF(
+        oscillator, r_cut=r_cut, force_tolerance=1e-7,
+        max_iterations=100, algorithm=algorithm,
+    )
+    energy, converged = solver.solve()
+    assert converged
+    expected = min(r_cut, target_radius) * direction
+    accepted = oscillator.state.copy()
+    np.testing.assert_allclose(accepted, expected, atol=1e-4 if target_radius > r_cut else 2e-7)
+    assert energy == pytest.approx(.5 * accepted @ accepted - field @ accepted)
+    np.testing.assert_allclose(solver.result.physical_forces[0], field - accepted)
+    # For this radial field, the Jacobian scales the force by s**3.
+    scale = np.sqrt(1 - (accepted @ accepted) / r_cut**2)
+    projected = scale**3 * (field - accepted)
+    np.testing.assert_allclose(solver.result.projected_forces[0], projected, atol=1e-14)
+    assert np.max(np.abs(projected)) <= solver.force_tolerance
+    if target_radius > r_cut:
+        assert np.max(np.abs(field - accepted)) > solver.force_tolerance
+    oscillator.state = np.zeros(3)
+    solver.restore_guess()
+    np.testing.assert_allclose(oscillator.state, accepted)
+    assert solver.solve()[1]

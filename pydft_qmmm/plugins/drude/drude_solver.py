@@ -95,6 +95,33 @@ class DrudeCalculator:
             + coordinates.reshape(-1, 3)
         )
 
+
+def _physical_displacements(
+        auxiliary: NDArray[np.float64], r_cut: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Map each auxiliary vector into the cutoff sphere and return its scale."""
+    u = auxiliary.reshape(-1, 3)
+    # Scale before computing sqrt(r_cut**2 + |u|**2) to avoid overflow.
+    magnitude = np.maximum(np.max(np.abs(u), axis=1, keepdims=True), r_cut)
+    _, exponent = np.frexp(magnitude)
+    scaled_u = np.ldexp(u, -exponent)
+    scaled_cut = np.ldexp(r_cut, -exponent)
+    denominator = np.sqrt(scaled_cut**2 + np.sum(scaled_u**2, axis=1, keepdims=True))
+    return r_cut * (scaled_u / denominator), scaled_cut / denominator
+
+
+def _auxiliary_displacements(
+        physical: NDArray[np.float64], r_cut: float,
+) -> NDArray[np.float64]:
+    """Invert the radial map for strictly interior physical displacements."""
+    r = physical.reshape(-1, 3)
+    radius = np.hypot.reduce(r, axis=1, keepdims=True)
+    if not np.all(radius < r_cut):
+        raise ValueError("Initial Drude displacements must be inside r_cut.")
+    scale = np.sqrt(((r_cut - radius) / r_cut) * (1.0 + radius / r_cut))
+    return (r / scale).ravel()
+
+
 class DrudeSCF:
     """Minimize energy with respect to Drude positions at fixed nuclei.
 
@@ -103,10 +130,13 @@ class DrudeSCF:
         max_iterations: Maximum number of optimizer iterations.
         algorithm: Any scipy.optimize algorithm accepting a gradient and
             not requiring a Hessian.
-        force_tolerance: Maximum absolute force component in kJ/mol/angstrom.
+        force_tolerance: Maximum auxiliary-coordinate force component in kJ/mol/angstrom.
+        r_cut: Maximum parent-relative Drude displacement in angstroms.
 
     Attributes:
-        result: SciPy result from the latest minimization, for diagnostics.
+        result: SciPy result in auxiliary coordinates. Its physical_forces and
+            projected_forces arrays hold the final forces on each Drude in physical
+            and auxiliary coordinates respectively, in kJ/mol/angstrom.
     """
 
     def __init__(
@@ -115,22 +145,45 @@ class DrudeSCF:
             max_iterations: int = 50,
             algorithm: str = "L-BFGS-B",
             force_tolerance: float = 0.10,
+            r_cut: float = 0.2,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be positive.")
         if not np.isfinite(force_tolerance) or force_tolerance <= 0:
             raise ValueError("force_tolerance must be finite and positive.")
+        if not np.isfinite(r_cut) or r_cut <= 0:
+            raise ValueError("r_cut must be finite and positive.")
         self.calculator = calculator
+        self.r_cut = r_cut
         self.max_iterations = max_iterations
         self.algorithm = algorithm
         self.force_tolerance = force_tolerance
         self.result: OptimizeResult | None = None
-        self._last_displacements: NDArray[np.float64] | None = None
+        self._last_auxiliary: NDArray[np.float64] | None = None
 
     def restore_guess(self) -> None:
         """Place the previous solution relative to the current parents."""
-        if self._last_displacements is not None:
-            self.calculator.state = self._last_displacements
+        if self._last_auxiliary is not None:
+            physical, _ = _physical_displacements(self._last_auxiliary, self.r_cut)
+            self.calculator.state = physical.ravel()
+
+    def _evaluate(
+            self, auxiliary: NDArray[np.float64],
+    ) -> tuple[float, NDArray[np.float64], NDArray[np.float64]]:
+        """Evaluate the energy and both gradients at the same physical geometry."""
+        physical, scale = _physical_displacements(auxiliary, self.r_cut)
+        energy, gradient = self.calculator.calculate(physical.ravel())
+        gradient = gradient.reshape(-1, 3)
+        # J = s (I - r r^T / r_cut^2), independently for each particle.
+        direction = physical / self.r_cut
+        dot = np.sum(direction * gradient, axis=1, keepdims=True)
+        return energy, gradient, scale * (gradient - direction * dot)
+
+    def _objective(
+            self, auxiliary: NDArray[np.float64],
+    ) -> tuple[float, NDArray[np.float64]]:
+        energy, _, projected = self._evaluate(auxiliary)
+        return energy, projected.ravel()
 
     def solve(self) -> tuple[float, bool]:
         from scipy.optimize import minimize
@@ -145,36 +198,34 @@ class DrudeSCF:
         }
         if self.algorithm == "L-BFGS-B":
             options["ftol"] = 0.0
-        initial = self._last_displacements
-        if initial is None:
-            initial = self.calculator.state
-        self.result = minimize(
-            self.calculator.calculate,
-            initial.copy(),
-            jac=True,
-            method=self.algorithm,
-            options=options,
-        )
-        # A failed L-BFGS-B line search can leave a good accepted point
-        # near the minimum. Retry once with fresh curvature information.
-        if (
-            self.algorithm == "L-BFGS-B" and not self.result.success
-            and self.result.status == 2
-            and 0 < self.result.nit < self.max_iterations
-        ):
-            options["maxiter"] -= self.result.nit
+        auxiliary = self._last_auxiliary
+        if auxiliary is None:
+            auxiliary = _auxiliary_displacements(self.calculator.state, self.r_cut)
+        for attempt in range(2):
             self.result = minimize(
-                self.calculator.calculate, self.result.x, jac=True,
+                self._objective, auxiliary, jac=True,
                 method=self.algorithm, options=options,
             )
-        energy, gradient = self.calculator.calculate(self.result.x)
-        converged = bool(
-            np.isfinite(energy)
-            and np.all(np.isfinite(gradient))
-            and np.max(np.abs(gradient)) <= self.force_tolerance
-        )
+            energy, gradient, residual = self._evaluate(self.result.x)
+            converged = bool(
+                np.isfinite(energy)
+                and np.all(np.isfinite(residual))
+                and np.max(np.abs(residual)) <= self.force_tolerance
+            )
+            # Retry a stalled line search once with the remaining iterations.
+            if converged or attempt or self.result.nit >= options["maxiter"]:
+                break
+            if not self.result.success and not (
+                self.algorithm == "L-BFGS-B" and self.result.status == 2
+            ):
+                break
+            options["maxiter"] -= self.result.nit
+            options["gtol"] = 0.0
+            auxiliary = self.result.x.copy()
+        self.result.physical_forces = -gradient.reshape(-1, 3)
+        self.result.projected_forces = -residual
         if converged:
-            self._last_displacements = self.result.x.copy()
+            self._last_auxiliary = self.result.x.copy()
         return energy, converged
 
 
