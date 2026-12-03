@@ -95,7 +95,8 @@ class CalculatorDrudeSCF(CalculatorPlugin):
         force_tolerance: Maximum projected force component in kJ/mol/angstrom.
         algorithm: any scipy.optimize algorithm not requiring a Hessian.
         max_iterations: Maximum Drude optimization iterations per step.
-        r_cut: Maximum parent-relative Drude displacement in angstroms.
+        r_cut: Maximum parent-relative displacement in angstroms. None uses
+            ordinary Cartesian displacements.
     """
 
     def __init__(
@@ -104,7 +105,7 @@ class CalculatorDrudeSCF(CalculatorPlugin):
             algorithm: str = "L-BFGS-B",
             max_iterations: int = 50,
             strict: bool = False,
-            r_cut: float = 0.2,
+            r_cut: float | None = None,
     ) -> None:
         self.force_tolerance = force_tolerance
         self.algorithm = algorithm

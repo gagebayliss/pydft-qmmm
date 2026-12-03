@@ -131,7 +131,8 @@ class DrudeSCF:
         algorithm: Any scipy.optimize algorithm accepting a gradient and
             not requiring a Hessian.
         force_tolerance: Maximum auxiliary-coordinate force component in kJ/mol/angstrom.
-        r_cut: Maximum parent-relative Drude displacement in angstroms.
+        r_cut: Maximum parent-relative displacement in angstroms. None uses
+            ordinary Cartesian displacements.
 
     Attributes:
         result: SciPy result in auxiliary coordinates. Its physical_forces and
@@ -145,13 +146,13 @@ class DrudeSCF:
             max_iterations: int = 50,
             algorithm: str = "L-BFGS-B",
             force_tolerance: float = 0.10,
-            r_cut: float = 0.2,
+            r_cut: float | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be positive.")
         if not np.isfinite(force_tolerance) or force_tolerance <= 0:
             raise ValueError("force_tolerance must be finite and positive.")
-        if not np.isfinite(r_cut) or r_cut <= 0:
+        if r_cut is not None and (not np.isfinite(r_cut) or r_cut <= 0):
             raise ValueError("r_cut must be finite and positive.")
         self.calculator = calculator
         self.r_cut = r_cut
@@ -164,13 +165,19 @@ class DrudeSCF:
     def restore_guess(self) -> None:
         """Place the previous solution relative to the current parents."""
         if self._last_auxiliary is not None:
-            physical, _ = _physical_displacements(self._last_auxiliary, self.r_cut)
-            self.calculator.state = physical.ravel()
+            coordinates = self._last_auxiliary
+            if self.r_cut is not None:
+                coordinates, _ = _physical_displacements(coordinates, self.r_cut)
+            self.calculator.state = coordinates.ravel()
 
     def _evaluate(
             self, auxiliary: NDArray[np.float64],
     ) -> tuple[float, NDArray[np.float64], NDArray[np.float64]]:
         """Evaluate the energy and both gradients at the same physical geometry."""
+        if self.r_cut is None:
+            energy, gradient = self.calculator.calculate(auxiliary)
+            gradient = gradient.reshape(-1, 3)
+            return energy, gradient, gradient
         physical, scale = _physical_displacements(auxiliary, self.r_cut)
         energy, gradient = self.calculator.calculate(physical.ravel())
         gradient = gradient.reshape(-1, 3)
@@ -200,7 +207,9 @@ class DrudeSCF:
             options["ftol"] = 0.0
         auxiliary = self._last_auxiliary
         if auxiliary is None:
-            auxiliary = _auxiliary_displacements(self.calculator.state, self.r_cut)
+            auxiliary = self.calculator.state
+            if self.r_cut is not None:
+                auxiliary = _auxiliary_displacements(auxiliary, self.r_cut)
         for attempt in range(2):
             self.result = minimize(
                 self._objective, auxiliary, jac=True,
@@ -215,12 +224,15 @@ class DrudeSCF:
             # Retry a stalled line search once with the remaining iterations.
             if converged or attempt or self.result.nit >= options["maxiter"]:
                 break
+            if self.r_cut is None and (self.result.success or self.result.nit == 0):
+                break
             if not self.result.success and not (
                 self.algorithm == "L-BFGS-B" and self.result.status == 2
             ):
                 break
             options["maxiter"] -= self.result.nit
-            options["gtol"] = 0.0
+            if self.r_cut is not None:
+                options["gtol"] = 0.0
             auxiliary = self.result.x.copy()
         self.result.physical_forces = -gradient.reshape(-1, 3)
         self.result.projected_forces = -residual
