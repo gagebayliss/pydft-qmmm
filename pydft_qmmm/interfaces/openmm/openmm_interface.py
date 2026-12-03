@@ -450,9 +450,9 @@ class OpenMMPotential(OpenMMInterface, AtomicPotential):
         """
         components = {}
         for force in range(self.base_context.getSystem().getNumForces()):
-            key = type(
-                self.base_context.getSystem().getForce(force),
-            ).__name__.replace("Force", "Energy")
+            term = self.base_context.getSystem().getForce(force)
+            name = term.getName() if term.getName() == "DrudeAnharmonicForce" else type(term).__name__
+            key = name.replace("Force", "Energy")
             key = "Base " + " ".join(re.findall("[A-Z][a-z]*", key))
             value = self._generate_state(
                 self.base_context,

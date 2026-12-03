@@ -512,3 +512,32 @@ def test_field_driven_drude(target_radius, algorithm):
     solver.restore_guess()
     np.testing.assert_allclose(oscillator.state, accepted)
     assert solver.solve()[1]
+
+
+@pytest.mark.parametrize("radius", [0., .05, .12])
+def test_openmm_anharmonic_drude(drude_dimer, radius):
+    options = dict(forcefield=FORCEFIELD, nonbonded_method="NoCutoff", platform="Reference")
+    baseline = MMHamiltonian(**options).build_calculator(drude_dimer.copy())
+    calculator = MMHamiltonian(
+        **options, drude_anharmonic_prefactor=800., drude_anharmonic_offset=.05,
+        drude_anharmonic_power=2.5,
+    ).build_calculator(drude_dimer)
+    for calc in (baseline, calculator):
+        adapter = DrudeCalculator(calc)
+        adapter.state = np.tile([radius, 0., 0.], len(adapter.indices))
+    excess = max(radius - .05, 0.)
+    expected = 2 * 800. * excess**2.5
+    # Isolate the native OpenMM group, including at coincident parent/Drude positions.
+    potential = calculator.potential
+    system = potential.base_context.getSystem()
+    group = next(f.getForceGroup() for f in system.getForces() if f.getName() == "DrudeAnharmonicForce")
+    state = potential.base_context.getState(getEnergy=True, getForces=True, groups={group})
+    assert state.getPotentialEnergy()._value == pytest.approx(expected)
+    forces = state.getForces(asNumpy=True)._value * .1
+    np.testing.assert_allclose(forces[adapter.indices, 0], -800. * 2.5 * excess**1.5, atol=1e-12)
+    np.testing.assert_allclose(forces[adapter.parent_indices], -forces[adapter.indices])
+    assert np.isfinite(forces).all()
+    if radius > 0:
+        result = calculator.calculate()
+        assert result.energy - baseline.calculate().energy == pytest.approx(expected, abs=1e-10)
+        assert result.components["Base Drude Anharmonic Energy"] == pytest.approx(expected)

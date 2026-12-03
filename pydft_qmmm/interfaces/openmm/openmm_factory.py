@@ -58,6 +58,9 @@ def openmm_interface_factory(
         pme_alpha: float | int | None = None,
         platform: str = "CPU",
         properties: dict[str,Any] | None = None,
+        drude_anharmonic_prefactor: float = 0.0,
+        drude_anharmonic_offset: float = 0.0,
+        drude_anharmonic_power: float = 6.0,
 ) -> openmm_interface.OpenMMPotential:
     r"""Build the interface to OpenMM.
 
@@ -76,6 +79,11 @@ def openmm_interface_factory(
             (:math:`\mathrm{nm^{-1}}`).
         platform: The platform to use for the OpenMM kernels. One of
             Reference, CPU, OpenCL, CUDA. 
+
+        drude_anharmonic_prefactor: Coefficient in kJ/mol/angstrom**power.
+            Zero disables the extra Drude-parent potential.
+        drude_anharmonic_offset: Displacement in angstroms where the term starts.
+        drude_anharmonic_power: Exponent of the excess displacement (greater than one).
 
     Returns:
         The OpenMM interface.
@@ -150,6 +158,10 @@ def openmm_interface_factory(
         )
     if nonbonded_method.upper() in PERIODIC:
         base_system.setDefaultPeriodicBoxVectors(*omm_box)
+    _add_drude_anharmonic_force(
+        base_system, drude_anharmonic_prefactor, drude_anharmonic_offset,
+        drude_anharmonic_power,
+    )
     _adjust_omm_forces(
         nonbonded_method,
         nonbonded_cutoff,
@@ -341,6 +353,33 @@ def _empty_omm_system(system: System, add_virtual_sites = True) -> openmm.System
             raise ValueError(f"Unsupported virtual-site type: {site_type}")
         omm_system.setVirtualSite(int(site_index), site)
     return omm_system
+
+
+def _add_drude_anharmonic_force(
+        system: openmm.System, prefactor: float, offset: float, power: float,
+) -> None:
+    """Add k * max(r - offset, 0)**power for each native Drude spring."""
+    if not math.isfinite(prefactor) or prefactor < 0:
+        raise ValueError("Drude anharmonic prefactor must be finite and nonnegative.")
+    if not math.isfinite(offset) or offset < 0:
+        raise ValueError("Drude anharmonic offset must be finite and nonnegative.")
+    if not math.isfinite(power) or power <= 1:
+        raise ValueError("Drude anharmonic power must be finite and greater than one.")
+    if prefactor == 0:
+        return
+    # OpenMM gives r in nm. Match the nonperiodic bonded displacement of the
+    # native Drude spring and express the excess length in angstroms.
+    bond = openmm.CustomBondForce(
+        f"{float(prefactor)}*max(10*r-{float(offset)},0)^{float(power)}",
+    )
+    bond.setName("DrudeAnharmonicForce")
+    for force in system.getForces():
+        if isinstance(force, openmm.DrudeForce):
+            for i in range(force.getNumParticles()):
+                drude, parent, *_ = force.getParticleParameters(i)
+                bond.addBond(drude, parent)
+    if bond.getNumBonds():
+        system.addForce(bond)
 
 
 def _adjust_omm_forces(
