@@ -94,38 +94,9 @@ class DrudeCalculator:
             for i, electric_field in zip(indices, field):
                 forces[i] += system.charges[i] * electric_field
         
-        anharm_energy, anharm_grad = self._anharmonic_pot()
-
-        energy += anharm_energy
-
         gradient = -forces[self.indices].reshape(-1)
-        gradient += anharm_grad
-
-        print(energy)
-        print(gradient)
 
         return energy, gradient
-
-    def _anharmonic_pot(
-            self,
-            ) -> tuple[float, NDArray[float64]]:
-        """return energy and gradient of anharmonic potential for
-        preventing polarization catastrophe.
-        """
-        k = 50000 # TODO: needs to be validated for other drude models besides swm4ndp. maybe choose
-        # automatically based on drude force constant.
-        power = 6
-        positions = self._get_drude_coordinates()
-        r = xp.sqrt((positions**2).sum(axis=1))
-        energy = float(xp.sum(k*r**power)) # is this why? # yeah.... cp.float64 isn't recognized ig
-        gradient = power * k * r[:,None] ** (power-2) * positions 
-        # power - 2 because positions is r times unit direction
-        if USE_CUPY:
-            gradient = xp.asnumpy(gradient)
-        print(energy)
-        print(gradient)
-        return energy, gradient.reshape(-1)
-        # testing in production!
 
     # want internal get_state that bypasses cupy conversion
     def _get_drude_coordinates(self) -> NDArray[float64]:
