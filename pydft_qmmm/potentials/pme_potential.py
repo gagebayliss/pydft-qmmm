@@ -170,7 +170,7 @@ class PMENuclearPotential(AtomicPotential, HelPMEPyInterface):
         """
         nuclear_charges = self.get_nuclear_charges()
         nuclei = sorted(self.system.select("subsystem I and not element Ep Lp"))
-        potential = self.compute_potential_and_derivs(nuclei)
+        potential = self.compute_potential_and_derivs(tuple(nuclei))
         return float(potential[:, 0].dot(nuclear_charges))
 
     def compute_forces(self) -> NDArray[np.float64]:
@@ -183,7 +183,7 @@ class PMENuclearPotential(AtomicPotential, HelPMEPyInterface):
         """
         nuclear_charges = self.get_nuclear_charges()
         nuclei = sorted(self.system.select("subsystem I and not element Ep Lp"))
-        potential = self.compute_potential_and_derivs(nuclei)
+        potential = self.compute_potential_and_derivs(tuple(nuclei))
         nuclear_forces = -(potential[:, 1:].T * nuclear_charges).T
         forces = np.zeros(self.system.positions.shape)
         forces[nuclei] = nuclear_forces
@@ -214,7 +214,7 @@ class PMENuclearPotential(AtomicPotential, HelPMEPyInterface):
         return nuclear_charges
 
     @system_cache("subsystems", "positions", "charges", "box")
-    def compute_potential_and_derivs(self,atom_indices) -> NDArray[np.float64]:
+    def compute_potential_and_derivs(self,atom_indices: tuple[int]) -> NDArray[np.float64]:
         r"""Calculate the PME potential and derivatives at the nuclei.
 
         Returns:
@@ -224,6 +224,7 @@ class PMENuclearPotential(AtomicPotential, HelPMEPyInterface):
             corresponding to the provided coordinates.
         """
         # this function gets used in PMEExlcudedPotential, target indices needs to be overrided
+        atom_indices = list(atom_indices)
         excluded = sorted(self.system.select("not subsystem III"))
         coordinates = self.system.positions[atom_indices]
         potential = np.zeros((len(coordinates), 4))
@@ -270,7 +271,7 @@ class PMEExcludedPotential(PMENuclearPotential):
         """
         ss_i = sorted(self.system.select("subsystem I"))
         charges = self.system.charges[ss_i]
-        potential = self.compute_potential_and_derivs(ss_i)
+        potential = self.compute_potential_and_derivs(tuple(ss_i))
         return -float(potential[:, 0].dot(charges))
 
     def compute_forces(self) -> NDArray[np.float64]:
