@@ -214,7 +214,7 @@ class PMENuclearPotential(AtomicPotential, HelPMEPyInterface):
         return nuclear_charges
 
     @system_cache("subsystems", "positions", "charges", "box")
-    def compute_potential_and_derivs(self,atom_indices: tuple[int]) -> NDArray[np.float64]:
+    def compute_potential_and_derivs(self,atom_indices: tuple[int,...]) -> NDArray[np.float64]:
         r"""Calculate the PME potential and derivatives at the nuclei.
 
         Returns:
