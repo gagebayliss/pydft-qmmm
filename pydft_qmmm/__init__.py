@@ -23,6 +23,7 @@ from .integrators import VerletIntegrator
 from .system import Atom
 from .system import System
 from .utils import generate_velocities
+from .utils.checkpoint import load_checkpoint
 from .wrappers import Optimization
 from .wrappers import Simulation
 

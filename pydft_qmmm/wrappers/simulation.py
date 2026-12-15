@@ -7,6 +7,8 @@ __all__ = ["Simulation"]
 import logging
 import time
 import csv
+from pathlib import Path
+from typing import Literal
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -14,6 +16,8 @@ import numpy as np
 from pydft_qmmm.calculators import CalculatorPlugin
 from pydft_qmmm.utils import ELEMENT_TO_MASS
 from pydft_qmmm.utils import Loggable
+from pydft_qmmm.utils.checkpoint import load_checkpoint
+from pydft_qmmm.utils.checkpoint import write_checkpoint
 from pydft_qmmm.integrators import IntegratorPlugin
 from pydft_qmmm.plugins import CalculatorCenter
 from pydft_qmmm.plugins import CalculatorWrap
@@ -45,6 +49,16 @@ class Simulation(Loggable):
             may be provided in place of a Hamiltonian object.
         plugins: A list of plugins to apply to the calculator or
             integrator objects before simulation.
+        output_directory: Directory for logs and checkpoints.
+        checkpoint_interval: Overwrite positions.npy and velocities.npy
+            on each text or CSV energy write by default ("log"), and on
+            the final step of each run. With both logs off, only the final
+            step is saved. Set a positive step interval to override the
+            schedule or None to disable checkpoints.
+        restart_from: Directory containing positions.npy and velocities.npy
+            for the same atoms in the same order. Frame numbering starts at zero.
+        strict: Raise FileNotFoundError if a restart file is missing.
+            By default, warn and start from the supplied system.
         kwargs: Additional options to provide to the logging
             functionality, see :class:`pydft_qmmm.utils.logging.Loggable`
             for a list of options.
@@ -62,15 +76,34 @@ class Simulation(Loggable):
             hamiltonian: StandaloneHamiltonian | None = None,
             calculator: Calculator | None = None,
             plugins: list[Plugin] | None = None,
+            output_directory: str | Path = ".",
+            checkpoint_interval: int | Literal["log"] | None = "log",
+            restart_from: str | Path | None = None,
+            strict: bool = False,
             **kwargs: Any,
     ) -> None:
+        log_intervals = tuple(
+            kwargs.get(f"{kind}_write_interval", 1)
+            for kind in ("log", "csv") if kwargs.get(f"{kind}_write", True)
+        )
+        # Keep updating simulation.energy even when file logging is off.
+        self._energy_intervals = log_intervals or (kwargs.get("log_write_interval", 1),)
+        self._checkpoint_intervals: tuple[int, ...] | None
+        if checkpoint_interval == "log":
+            self._checkpoint_intervals = log_intervals
+        elif checkpoint_interval is None:
+            self._checkpoint_intervals = None
+        elif isinstance(checkpoint_interval, int) and checkpoint_interval > 0:
+            self._checkpoint_intervals = (checkpoint_interval,)
+        else:
+            raise ValueError("checkpoint_interval must be positive, 'log', or None")
+        if restart_from is not None:
+            load_checkpoint(system, restart_from, strict=strict)
+        self.output_directory = Path(output_directory)
         # Perform logging setup
-        super().__init__(**kwargs)
+        super().__init__(output_directory=str(output_directory), **kwargs)
         for handler in self.handlers:
             logger.addHandler(handler)
-        # Get write intervals, if any
-        self._write_interval = kwargs.get("log_write_interval",1)
-        # TODO
 
         # Set calculator and build if necessary.
         if calculator is not None:
@@ -146,6 +179,11 @@ class Simulation(Loggable):
 
             self._frame += 1
             self.calculate_energy_forces()
+            if self._checkpoint_intervals is not None and (
+                i == steps - 1
+                or any(self._frame % n == 0 for n in self._checkpoint_intervals)
+            ):
+                write_checkpoint(self.system, self.output_directory)
 
             #### timing ####
 #             calculate_time = time.perf_counter()
@@ -179,7 +217,7 @@ class Simulation(Loggable):
 
         self.system.forces = results.forces
 
-        if self._frame % self._write_interval == 0:
+        if any(self._frame % n == 0 for n in self._energy_intervals):
             # we don't need to calculate this every timestep
             kinetic_energy = self.integrator.compute_kinetic_energy(
                 self.system,
