@@ -49,6 +49,20 @@ def test_checkpoint_interval(tmp_path, interval, writes):
             )
 
 
+@pytest.mark.parametrize("present", [None, "positions.npy", "velocities.npy"])
+def test_missing_checkpoint(tmp_path, present):
+    if present:
+        np.save(tmp_path / present, np.ones((1, 3)))
+    with pytest.warns(RuntimeWarning, match="Checkpoint file .* is missing"):
+        simulation = make_simulation(tmp_path / "next", restart_from=tmp_path)
+    np.testing.assert_array_equal(simulation.system.positions, np.zeros((1, 3)))
+    np.testing.assert_array_equal(simulation.system.velocities, np.zeros((1, 3)))
+    simulation.run_dynamics(1)
+
+    with pytest.raises(FileNotFoundError):
+        make_simulation(tmp_path / "strict", restart_from=tmp_path, strict=True)
+
+
 def test_checkpoint_shape_mismatch(tmp_path):
     system = System([Atom(mass=1.)])
     np.save(tmp_path / "positions.npy", np.ones((1, 3)))

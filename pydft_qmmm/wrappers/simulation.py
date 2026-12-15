@@ -56,6 +56,8 @@ class Simulation(Loggable):
             schedule or None to disable checkpoints.
         restart_from: Directory containing positions.npy and velocities.npy
             for the same atoms in the same order. Frame numbering starts at zero.
+        strict: Raise FileNotFoundError if a restart file is missing.
+            By default, warn and start from the supplied system.
         kwargs: Additional options to provide to the logging
             functionality, see :class:`pydft_qmmm.utils.logging.Loggable`
             for a list of options.
@@ -76,6 +78,7 @@ class Simulation(Loggable):
             output_directory: str | Path = ".",
             checkpoint_interval: int | Literal["log"] | None = "log",
             restart_from: str | Path | None = None,
+            strict: bool = False,
             **kwargs: Any,
     ) -> None:
         self._checkpoint_intervals: tuple[int, ...] | None
@@ -91,7 +94,7 @@ class Simulation(Loggable):
         else:
             raise ValueError("checkpoint_interval must be positive, 'log', or None")
         if restart_from is not None:
-            load_checkpoint(system, restart_from)
+            load_checkpoint(system, restart_from, strict=strict)
         self.output_directory = Path(output_directory)
         # Perform logging setup
         super().__init__(output_directory=str(output_directory), **kwargs)
